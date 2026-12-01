@@ -55,7 +55,7 @@ def main():
     # worker, so there is no need to defer twice.
     from GUI.update_dialog import schedule_update_check
 
-    QTimer.singleShot(1500, lambda: schedule_update_check(window, delay_ms=0))
+    QTimer.singleShot(1500, lambda: schedule_update_check(window))
 
     sys.exit(app.exec())
 

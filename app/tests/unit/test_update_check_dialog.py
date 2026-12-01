@@ -7,11 +7,13 @@ Verifies that ``CheckUpdateDialog`` shows a checking indicator, drives a
 made.
 """
 
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
-from GUI.update_dialog import CheckUpdateDialog, UpdateDialog, _CheckUpdateWorker
+from GUI.update_dialog import CheckUpdateDialog, UpdateDialog, _CheckUpdateWorker, schedule_update_check
 from PyQt6.QtCore import QCoreApplication
+from PyQt6.QtWidgets import QMessageBox, QWidget
 from services.update_checker import DownloadResult, LatestRelease, UpdateOutcome, UpdateResult
 
 OWNER = "SDSMT-Capstone-Spice-GUI-Team"
@@ -75,6 +77,7 @@ class TestCheckUpdateDialog:
         QCoreApplication.processEvents()
         assert "1.2.0 is available" in dialog._result_text.text()
         assert dialog._download_btn.isEnabled()
+        assert not dialog._download_btn.isHidden()
         assert dialog._download_btn._release == LatestRelease("1.2.0", "https://dl/SpiceGUI.exe")
 
     def test_up_to_date_hides_download(self, qtbot, monkeypatch):
@@ -90,6 +93,7 @@ class TestCheckUpdateDialog:
         QCoreApplication.processEvents()
         assert "up to date" in dialog._result_text.text().lower()
         assert not dialog._download_btn.isEnabled()
+        assert dialog._download_btn.isHidden()
 
     def test_error_shows_message_no_download(self, qtbot, monkeypatch):
         monkeypatch.setattr(
@@ -104,13 +108,19 @@ class TestCheckUpdateDialog:
         QCoreApplication.processEvents()
         assert "Offline" in dialog._result_text.text()
         assert not dialog._download_btn.isEnabled()
+        assert dialog._download_btn.isHidden()
 
-    def test_download_runs_on_worker_and_quits_on_success(self, qtbot, monkeypatch):
-        # The download runs on a background worker; patch the function where the
-        # worker calls it so no real I/O happens.
-        with patch(
-            "GUI.update_dialog.download_and_open_installer",
-            MagicMock(return_value=DownloadResult(launched=True)),
+    def test_download_runs_on_worker_and_quits_on_success(self, qtbot, tmp_path):
+        # The download runs on a background worker; launch happens on the UI thread.
+        installer_file = tmp_path / "SpiceGUI.exe"
+        installer_file.write_bytes(b"PEfake")
+        with (
+            patch(
+                "GUI.update_dialog.download_installer",
+                MagicMock(return_value=DownloadResult(launched=False, installer_path=installer_file)),
+            ),
+            patch("GUI.update_dialog.open_installer", MagicMock(return_value=True)) as opener,
+            patch("GUI.update_dialog._quit_after_launch"),
         ):
             dialog = CheckUpdateDialog(parent=None)
             dialog.start()
@@ -119,17 +129,19 @@ class TestCheckUpdateDialog:
             result = UpdateResult(UpdateOutcome.AVAILABLE, latest=LatestRelease("1.2.0", "https://dl/SpiceGUI.exe"))
             dialog._on_check_finished(result)
             assert dialog._download_btn.isEnabled()
+            assert not dialog._download_btn.isHidden()
             dialog._on_download()
             # The download happened on a worker; the buttons are disabled while it runs.
             assert not dialog._download_btn.isEnabled()
             qtbot.waitUntil(lambda: dialog._worker._finished, timeout=5000)
             QCoreApplication.processEvents()
+            opener.assert_called_once_with(installer_file)
             # After a successful download the app quits via _quit_after_launch.
             assert dialog._status_label.text() == "The installer has launched. Quitting to let it install…"
 
-    def test_download_reports_failure_and_reenables_buttons(self, qtbot, monkeypatch):
+    def test_download_reports_failure_and_reenables_buttons(self, qtbot):
         with patch(
-            "GUI.update_dialog.download_and_open_installer",
+            "GUI.update_dialog.download_installer",
             MagicMock(return_value=DownloadResult(launched=False)),
         ):
             dialog = CheckUpdateDialog(parent=None)
@@ -162,6 +174,7 @@ class TestCheckUpdateDialog:
         assert "1.2.0" in dialog._result_text.text()
         # A release with no installer URL should be handled gracefully.
         assert not dialog._download_btn.isEnabled()
+        assert dialog._download_btn.isHidden()
 
 
 class TestUpdateDialogSkip:
@@ -176,9 +189,12 @@ class TestUpdateDialogSkip:
     def test_skip_does_not_download_installer(self, qtbot, monkeypatch):
         # If Skip were still wired to download, this assertion would fail: the
         # installer must never be fetched when the user chooses to skip.
-        with patch(
-            "GUI.update_dialog.download_and_open_installer", MagicMock(return_value=DownloadResult(launched=False))
-        ) as download:
+        with (
+            patch(
+                "GUI.update_dialog.download_installer", MagicMock(return_value=DownloadResult(launched=False))
+            ) as download,
+            patch("GUI.update_dialog.open_installer", MagicMock(return_value=True)) as opener,
+        ):
             dialog = UpdateDialog(LatestRelease("1.2.0", "https://dl/SpiceGUI.exe"), parent=None)
             qtbot.addWidget(dialog)
             # Patch settings so _skip can record the skip without real I/O.
@@ -186,14 +202,22 @@ class TestUpdateDialogSkip:
             dialog._skip()
             QCoreApplication.processEvents()
             download.assert_not_called()
+            opener.assert_not_called()
             # Skip must not run a background worker either.
             assert dialog._worker is None
 
-    def test_skip_still_downloads_when_download_pressed(self, qtbot, monkeypatch):
+    def test_skip_still_downloads_when_download_pressed(self, qtbot, monkeypatch, tmp_path):
         # Sanity check: the download path itself still works — only Skip is
         # exempt — so the Skip test above is meaningful.
-        with patch(
-            "GUI.update_dialog.download_and_open_installer", MagicMock(return_value=DownloadResult(launched=True))
+        installer_file = tmp_path / "SpiceGUI.exe"
+        installer_file.write_bytes(b"PEfake")
+        with (
+            patch(
+                "GUI.update_dialog.download_installer",
+                MagicMock(return_value=DownloadResult(launched=False, installer_path=installer_file)),
+            ),
+            patch("GUI.update_dialog.open_installer", MagicMock(return_value=True)) as opener,
+            patch("GUI.update_dialog._quit_after_launch"),
         ):
             dialog = UpdateDialog(LatestRelease("1.2.0", "https://dl/SpiceGUI.exe"), parent=None)
             qtbot.addWidget(dialog)
@@ -201,7 +225,208 @@ class TestUpdateDialogSkip:
             dialog._accept()
             qtbot.waitUntil(lambda: dialog._worker is None or dialog._worker._finished, timeout=5000)
             QCoreApplication.processEvents()
+            opener.assert_called_once_with(installer_file)
             assert dialog._status_label.text() == "The installer has launched. Quitting to let it install…"
+            assert not dialog._accept_btn.isEnabled()
+            assert not dialog._dismiss_btn.isEnabled()
+            assert not dialog._skip_btn.isEnabled()
+
+
+class TestScheduleUpdateCheck:
+    """Startup update check keeps worker alive, runs check, and honors skipped versions."""
+
+    def test_schedule_update_check_keeps_worker_alive_and_opens_dialog(self, qtbot, monkeypatch):
+        monkeypatch.setattr("GUI.update_dialog._is_frozen", lambda: True)
+        done = threading.Event()
+
+        def slow_check(current_version, owner, repo):
+            done.wait(timeout=1.0)
+            return LatestRelease("9.9.9", "https://github.com/SpiceGUI.exe")
+
+        monkeypatch.setattr("GUI.update_dialog.check_for_update", slow_check)
+        monkeypatch.setattr("GUI.update_dialog._is_version_skipped", lambda tag: False)
+
+        shown = []
+        fake_dialog = MagicMock()
+        fake_dialog.exec.side_effect = lambda: shown.append(True)
+        monkeypatch.setattr("GUI.update_dialog.UpdateDialog", lambda release, parent=None: fake_dialog)
+
+        parent = QWidget()
+        qtbot.addWidget(parent)
+        schedule_update_check(parent)
+        worker = getattr(parent, "_update_worker", None)
+        assert worker is not None
+        done.set()
+        qtbot.waitUntil(lambda: worker.isFinished(), timeout=5000)
+        QCoreApplication.processEvents()
+        assert shown == [True]
+
+    def test_schedule_update_check_ignores_skipped_version(self, qtbot, monkeypatch):
+        monkeypatch.setattr("GUI.update_dialog._is_frozen", lambda: True)
+        monkeypatch.setattr(
+            "GUI.update_dialog.check_for_update",
+            lambda current_version, owner, repo: LatestRelease("1.2.0", "https://github.com/SpiceGUI.exe"),
+        )
+        fake_settings = MagicMock()
+        fake_settings.get_str.return_value = "1.2.0"
+        monkeypatch.setattr("controllers.settings_service.settings", fake_settings)
+
+        dialog_cls = MagicMock()
+        monkeypatch.setattr("GUI.update_dialog.UpdateDialog", dialog_cls)
+
+        parent = QWidget()
+        qtbot.addWidget(parent)
+        schedule_update_check(parent)
+        worker = getattr(parent, "_update_worker", None)
+        assert worker is not None
+        qtbot.waitUntil(lambda: worker.isFinished(), timeout=5000)
+        QCoreApplication.processEvents()
+        dialog_cls.assert_not_called()
+
+    def test_schedule_update_check_noop_when_not_frozen(self, qtbot, monkeypatch):
+        monkeypatch.setattr("GUI.update_dialog._is_frozen", lambda: False)
+        check_spy = MagicMock()
+        monkeypatch.setattr("GUI.update_dialog.check_for_update", check_spy)
+
+        parent = QWidget()
+        qtbot.addWidget(parent)
+        schedule_update_check(parent)
+        assert getattr(parent, "_update_worker", None) is None
+        check_spy.assert_not_called()
+
+
+class TestDownloadCancelAndUnsavedPrompt:
+    """Esc mid-download must cancel safely and unsaved work must prompt before quit."""
+
+    def test_esc_mid_download_cancels_without_launching_or_quitting(self, qtbot, tmp_path):
+        installer_file = tmp_path / "SpiceGUI.exe"
+        started = threading.Event()
+        gate = threading.Event()
+
+        def slow_download(release):
+            installer_file.write_bytes(b"PEfake")
+            started.set()
+            gate.wait(timeout=2.0)
+            return DownloadResult(launched=False, installer_path=installer_file)
+
+        with (
+            patch("GUI.update_dialog.download_installer", side_effect=slow_download),
+            patch("GUI.update_dialog.open_installer") as opener,
+            patch("GUI.update_dialog._quit_after_launch") as quitter,
+        ):
+            dialog = UpdateDialog(LatestRelease("1.2.0", "https://github.com/SpiceGUI.exe"), parent=None)
+            qtbot.addWidget(dialog)
+            dialog._accept()
+            assert started.wait(timeout=2.0)
+            dialog.reject()  # Simulates pressing Esc mid-download
+            gate.set()
+            qtbot.waitUntil(lambda: not dialog._downloading, timeout=5000)
+            opener.assert_not_called()
+            quitter.assert_not_called()
+            assert not installer_file.exists()
+
+    def test_check_update_dialog_esc_mid_download_cancels(self, qtbot, tmp_path):
+        installer_file = tmp_path / "SpiceGUI.exe"
+        started = threading.Event()
+        gate = threading.Event()
+
+        def slow_download(release):
+            installer_file.write_bytes(b"PEfake")
+            started.set()
+            gate.wait(timeout=2.0)
+            return DownloadResult(launched=False, installer_path=installer_file)
+
+        with (
+            patch("GUI.update_dialog.download_installer", side_effect=slow_download),
+            patch("GUI.update_dialog.open_installer") as opener,
+            patch("GUI.update_dialog._quit_after_launch") as quitter,
+        ):
+            dialog = CheckUpdateDialog(parent=None)
+            qtbot.addWidget(dialog)
+            dialog._on_check_finished(
+                UpdateResult(UpdateOutcome.AVAILABLE, latest=LatestRelease("1.2.0", "https://github.com/SpiceGUI.exe"))
+            )
+            dialog._on_download()
+            assert started.wait(timeout=2.0)
+            dialog.reject()
+            gate.set()
+            qtbot.waitUntil(lambda: not dialog._downloading, timeout=5000)
+            opener.assert_not_called()
+            quitter.assert_not_called()
+            assert not installer_file.exists()
+
+    @pytest.mark.parametrize(
+        "choice,save_clears_dirty,expect_save,expect_launch",
+        [
+            (QMessageBox.StandardButton.Cancel, False, False, False),
+            (QMessageBox.StandardButton.Save, False, True, False),
+            (QMessageBox.StandardButton.Save, True, True, True),
+            (QMessageBox.StandardButton.Discard, False, False, True),
+        ],
+    )
+    def test_unsaved_changes_prompt(
+        self,
+        qtbot,
+        monkeypatch,
+        tmp_path,
+        choice,
+        save_clears_dirty,
+        expect_save,
+        expect_launch,
+    ):
+        installer_file = tmp_path / "SpiceGUI.exe"
+        installer_file.write_bytes(b"PEfake")
+
+        parent = QWidget()
+        qtbot.addWidget(parent)
+        parent._dirty = True
+        parent._on_save = MagicMock(
+            side_effect=(lambda: setattr(parent, "_dirty", False)) if save_clears_dirty else None
+        )
+
+        monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *args, **kwargs: choice))
+
+        with (
+            patch(
+                "GUI.update_dialog.download_installer",
+                return_value=DownloadResult(launched=False, installer_path=installer_file),
+            ),
+            patch("GUI.update_dialog.open_installer", return_value=True) as opener,
+            patch("GUI.update_dialog._quit_after_launch"),
+        ):
+            dialog = UpdateDialog(LatestRelease("1.2.0", "https://github.com/SpiceGUI.exe"), parent=parent)
+            qtbot.addWidget(dialog)
+            dialog._accept()
+            qtbot.waitUntil(lambda: dialog._worker is None or dialog._worker.isFinished(), timeout=5000)
+            QCoreApplication.processEvents()
+
+            assert parent._on_save.called is expect_save
+            assert opener.called is expect_launch
+            if not expect_launch:
+                assert not installer_file.exists()
+
+
+def test_close_event_waits_for_running_update_worker(qtbot):
+    from GUI.main_window_settings import SettingsMixin
+    from PyQt6.QtGui import QCloseEvent
+
+    class Host(SettingsMixin, QWidget):
+        def __init__(self):
+            super().__init__()
+            self.splash_screen = None
+            self.file_ctrl = MagicMock()
+            self._update_worker = MagicMock()
+            self._update_worker.isRunning.return_value = True
+
+        def _save_settings(self):
+            return None
+
+    host = Host()
+    qtbot.addWidget(host)
+    event = QCloseEvent()
+    host.closeEvent(event)
+    host._update_worker.stop.assert_called_once_with()
+    host._update_worker.wait.assert_called_once()
 
 
 def test_check_for_update_shows_dialog(qtbot, monkeypatch):

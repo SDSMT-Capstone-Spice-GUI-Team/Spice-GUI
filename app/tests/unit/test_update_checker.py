@@ -17,9 +17,12 @@ from services.update_checker import (
     LatestRelease,
     _fetch_latest,
     _fetch_sha256,
+    _pick_latest_release,
     _select_installer,
+    _validate_installer_url,
     check_for_update,
     download_and_open_installer,
+    download_installer,
     is_newer,
     parse_version,
     verify_installer,
@@ -31,13 +34,23 @@ REPO = "Spice-GUI"
 
 
 class FakeResponse:
-    """Minimal stand-in for a urllib response (has .read())."""
+    """Minimal stand-in for a urllib response (has .read() and .geturl())."""
 
-    def __init__(self, payload: bytes) -> None:
+    def __init__(self, payload: bytes, url: str = "https://github.com/SpiceGUI.exe") -> None:
         self._payload = payload
+        self._url = url
 
-    def read(self) -> bytes:
-        return self._payload
+    def read(self, amt: int = -1) -> bytes:
+        if amt is None or amt < 0:
+            data = self._payload
+            self._payload = b""
+            return data
+        chunk = self._payload[:amt]
+        self._payload = self._payload[amt:]
+        return chunk
+
+    def geturl(self) -> str:
+        return self._url
 
     def __enter__(self) -> "FakeResponse":
         return self
@@ -46,12 +59,12 @@ class FakeResponse:
         return None
 
 
-def _fake_opener(payload: bytes):
+def _fake_opener(payload: bytes, url: str = "https://github.com/SpiceGUI.exe"):
     """Return a fake opener whose ``open`` yields a ``FakeResponse``."""
 
     class _Opener:
         def open(self, request, timeout=None):  # noqa: ARG003 - signature mirrors urllib
-            return FakeResponse(payload)
+            return FakeResponse(payload, url=url)
 
     return _Opener()
 
@@ -108,6 +121,23 @@ class TestIsNewer:
 
     def test_prefix_tags(self):
         assert is_newer("v1.2.3", "1.2.0") is True
+
+    @pytest.mark.parametrize(
+        "newer,older",
+        [
+            ("v0.1.2-alpha", "0.1.2-dev"),
+            ("v0.1.2-alpha.2", "v0.1.2-alpha.1"),
+            ("v0.1.2-beta", "v0.1.2-alpha"),
+            ("v0.1.2-rc1", "v0.1.2-beta"),
+            ("v0.1.2", "v0.1.2-alpha"),
+            ("v0.1.2", "v0.1.2-beta"),
+            ("v0.1.2", "v0.1.2-rc1"),
+            ("v0.1.3-alpha", "v0.1.2"),
+        ],
+    )
+    def test_prerelease_ordering(self, newer, older):
+        assert is_newer(newer, older) is True
+        assert is_newer(older, newer) is False
 
 
 class TestSelectInstaller:
@@ -315,13 +345,13 @@ class TestFetchSha256:
 
         # Sidecar text may be "hexdigest filename"; only the digest is returned.
         monkeypatch.setattr(uc, "_HTTP_OPENER", _fake_opener(b"<sha>  SpiceGUI.exe\n"))
-        assert uc._fetch_sha256("https://dl/x.sha256") == "<sha>"
+        assert uc._fetch_sha256("https://github.com/x.sha256") == "<sha>"
 
     def test_missing_sidecar_returns_none(self, monkeypatch):
         import services.update_checker as uc
 
         monkeypatch.setattr(uc, "_HTTP_OPENER", _fake_opener_raise(RuntimeError("404")))
-        assert uc._fetch_sha256("https://dl/missing.sha256") is None
+        assert uc._fetch_sha256("https://github.com/missing.sha256") is None
 
 
 class TestVerifyInstaller:
@@ -343,3 +373,138 @@ class TestVerifyInstaller:
         path = tmp_path / "installer.exe"
         path.write_bytes(content)
         assert verify_installer(path, "0" * 64) is False
+
+
+class TestPickLatestAndSidecarEndToEnd:
+    """Verify _pick_latest_release populates sidecar_url and orders prereleases."""
+
+    def test_pick_latest_prefers_final_over_prerelease_regardless_of_order(self):
+        releases = [
+            {
+                "tag_name": "v0.1.2-alpha",
+                "published_at": "2026-01-01T00:00:00Z",
+                "assets": [{"name": "SpiceGUI.exe", "browser_download_url": "https://github.com/a.exe"}],
+            },
+            {
+                "tag_name": "v0.1.2",
+                "published_at": "2026-01-03T00:00:00Z",
+                "assets": [{"name": "SpiceGUI.exe", "browser_download_url": "https://github.com/final.exe"}],
+            },
+            {
+                "tag_name": "v0.1.2-beta",
+                "published_at": "2026-01-02T00:00:00Z",
+                "assets": [{"name": "SpiceGUI.exe", "browser_download_url": "https://github.com/b.exe"}],
+            },
+        ]
+        best = _pick_latest_release(releases)
+        assert best is not None
+        assert best.tag == "v0.1.2"
+
+    def test_payload_sidecar_rejects_tampered_installer_end_to_end(self):
+        payload = json.dumps(
+            [
+                {
+                    "tag_name": "v0.2.0",
+                    "published_at": "2026-01-01T00:00:00Z",
+                    "assets": [
+                        {"name": "SpiceGUI-0.2.0.exe", "browser_download_url": "https://github.com/SpiceGUI-0.2.0.exe"},
+                        {
+                            "name": "SpiceGUI-0.2.0.exe.sha256",
+                            "browser_download_url": "https://github.com/SpiceGUI-0.2.0.exe.sha256",
+                        },
+                    ],
+                }
+            ]
+        ).encode("utf-8")
+        release = _fetch_latest(OWNER, REPO, lambda req: FakeResponse(payload))
+        assert release is not None
+        assert release.sidecar_url == "https://github.com/SpiceGUI-0.2.0.exe.sha256"
+
+        opener = _FakeInstallerOpener()
+        result = download_and_open_installer(
+            release,
+            downloader=_FakeDownloader(b"tampered-bytes"),
+            opener_file=opener,
+            hash_fetcher=lambda url: "0" * 64,
+        )
+        assert result.launched is False
+        assert result.hash_mismatch is True
+        assert opener.opened is None
+
+    def test_failed_sidecar_fetch_refuses_launch(self):
+        opener = _FakeInstallerOpener()
+        release = LatestRelease(
+            "0.2.0",
+            "https://github.com/SpiceGUI.exe",
+            sidecar_url="https://github.com/SpiceGUI.exe.sha256",
+        )
+        result = download_and_open_installer(
+            release,
+            downloader=_FakeDownloader(b"PEfakeexe"),
+            opener_file=opener,
+            hash_fetcher=lambda url: None,
+        )
+        assert result.launched is False
+        assert result.hash_unavailable is True
+        assert opener.opened is None
+
+    def test_download_installer_separates_download_from_launch(self):
+        release = LatestRelease("0.2.0", "https://github.com/SpiceGUI.exe")
+        result = download_installer(release, downloader=_FakeDownloader(b"PEfakeexe"))
+        assert result.launched is False
+        assert result.installer_path is not None
+        assert result.installer_path.is_file()
+        result.installer_path.unlink(missing_ok=True)
+
+
+class TestUrlAndRedirectSecurity:
+    """Host validation must reject userinfo bypasses, wrong hosts, and unsafe redirects."""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://github.com/org/repo/releases/download/v1/SpiceGUI.exe",
+            "https://objects.githubusercontent.com/github-production-release-asset/x.exe",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/x.exe",
+        ],
+    )
+    def test_accepts_allowed_github_hosts(self, url):
+        _validate_installer_url(url)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://github.com/org/repo/SpiceGUI.exe",
+            "https://github.com:x@evil.example/x.exe",
+            "https://user@github.com/x.exe",
+            "https://release-assets.github.com/x.exe",
+            "https://evil.example/SpiceGUI.exe",
+            "file:///C:/temp/SpiceGUI.exe",
+        ],
+    )
+    def test_rejects_disallowed_or_bypass_urls(self, url):
+        with pytest.raises(ValueError):
+            _validate_installer_url(url)
+
+    def test_download_rejects_redirect_to_untrusted_host(self, monkeypatch, tmp_path):
+        import services.update_checker as uc
+
+        monkeypatch.setattr(
+            uc,
+            "_HTTP_OPENER",
+            _fake_opener(b"evil-exe", url="https://evil.example/payload.exe"),
+        )
+        dest = tmp_path / "out.exe"
+        with pytest.raises(ValueError):
+            uc._download_to("https://github.com/org/repo/releases/download/v1/SpiceGUI.exe", dest)
+        assert not dest.exists() or dest.read_bytes() == b""
+
+    def test_fetch_sha256_rejects_redirect_to_untrusted_host(self, monkeypatch):
+        import services.update_checker as uc
+
+        monkeypatch.setattr(
+            uc,
+            "_HTTP_OPENER",
+            _fake_opener(b"abcd  SpiceGUI.exe\n", url="https://evil.example/x.sha256"),
+        )
+        assert uc._fetch_sha256("https://github.com/org/repo/releases/download/v1/SpiceGUI.exe.sha256") is None

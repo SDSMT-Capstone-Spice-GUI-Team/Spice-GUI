@@ -45,12 +45,22 @@ INSTALLER_SUFFIX = ".exe"
 # Timeout (seconds) for release queries; startup must never hang on the network.
 _NETWORK_TIMEOUT = 5.0
 
-# GitHub hosts that may serve a downloadable installer asset.
+# GitHub hosts that may serve a downloadable installer asset or sidecar hash.
 _GITHUB_INSTALLER_HOSTS = (
     "github.com",
     "objects.githubusercontent.com",
-    "release-assets.github.com",
+    "release-assets.githubusercontent.com",
 )
+
+# Precedence ranks for common pre-release stage labels (final > rc > beta > alpha > dev).
+_PRERELEASE_RANKS = {
+    "dev": 0,
+    "a": 1,
+    "alpha": 1,
+    "b": 2,
+    "beta": 2,
+    "rc": 3,
+}
 
 # Fixed temp-file prefix, so the file name never reflects the (untrusted) URL.
 _INSTALLER_TEMP_PREFIX = "SpiceGUI-update-"
@@ -71,7 +81,7 @@ def _is_frozen() -> bool:
 
 
 def parse_version(version: str) -> tuple[int, ...]:
-    """Normalize a release tag into a comparable tuple of ints.
+    """Normalize a release tag's numeric core into a comparable tuple of ints.
 
     Leading ``v`` prefixes, pre-release / build metadata (``-rc1``, ``+build.5``)
     and surrounding whitespace are stripped; non-numeric components are ignored.
@@ -85,9 +95,31 @@ def parse_version(version: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
+def _prerelease_key(prerelease: str) -> tuple[int, tuple[int, ...], str]:
+    """Return a sortable key for a pre-release suffix (``dev < alpha < beta < rc``)."""
+    normalized = prerelease.strip().lower()
+    match = re.match(r"^(dev|alpha|a|beta|b|rc)(?:[.\-_]?(\d+(?:\.\d+)*))?(.*)$", normalized)
+    if match:
+        stage, num_part, rest = match.groups()
+        rank = _PRERELEASE_RANKS[stage]
+        nums = tuple(int(part) for part in num_part.split(".")) if num_part else (0,)
+        return (rank, nums, rest)
+    return (-1, (0,), normalized)
+
+
+def version_key(version: str) -> tuple[tuple[int, ...], int, tuple[int, tuple[int, ...], str]]:
+    """Return a full comparison key ordering pre-releases before final releases."""
+    without_build = version.strip().lstrip("v").split("+", 1)[0]
+    core_str, _, pre_str = without_build.partition("-")
+    core = parse_version(core_str)
+    if not pre_str:
+        return (core, 1, (0, (), ""))
+    return (core, 0, _prerelease_key(pre_str))
+
+
 def is_newer(latest: str, current: str) -> bool:
     """Return True when ``latest`` is strictly greater than ``current``."""
-    return parse_version(latest) > parse_version(current)
+    return version_key(latest) > version_key(current)
 
 
 @dataclass(frozen=True)
@@ -132,12 +164,30 @@ class UpdateResult:
     error: str | None = None
 
 
+def _select_installer_assets(assets: list[dict]) -> tuple[str | None, str | None]:
+    """Return ``(installer_url, sidecar_url)`` for the first ``.exe`` asset and its ``.sha256``."""
+    installer_name: str | None = None
+    installer_url: str | None = None
+    for asset in assets:
+        name = asset.get("name", "")
+        if name.endswith(INSTALLER_SUFFIX):
+            installer_name = name
+            installer_url = asset.get("browser_download_url")
+            break
+    if not installer_url or not installer_name:
+        return None, None
+    sidecar_name = f"{installer_name}.sha256"
+    sidecar_url = next(
+        (asset.get("browser_download_url") for asset in assets if asset.get("name") == sidecar_name),
+        None,
+    )
+    return installer_url, sidecar_url
+
+
 def _select_installer(assets: list[dict]) -> str | None:
     """Return the browser download URL of the first ``.exe`` installer asset."""
-    for asset in assets:
-        if asset.get("name", "").endswith(INSTALLER_SUFFIX):
-            return asset.get("browser_download_url")
-    return None
+    installer_url, _ = _select_installer_assets(assets)
+    return installer_url
 
 
 def _pick_latest_release(releases) -> LatestRelease | None:
@@ -158,11 +208,11 @@ def _pick_latest_release(releases) -> LatestRelease | None:
         tag = entry.get("tag_name")
         if not tag:
             continue
-        installer_url = _select_installer(entry.get("assets") or [])
+        installer_url, sidecar_url = _select_installer_assets(entry.get("assets") or [])
         if not installer_url:
             continue
-        candidate = LatestRelease(tag=tag, installer_url=installer_url)
-        if best is None or parse_version(tag) > parse_version(best.tag):
+        candidate = LatestRelease(tag=tag, installer_url=installer_url, sidecar_url=sidecar_url)
+        if best is None or is_newer(tag, best.tag):
             best = candidate
     return best
 
@@ -254,15 +304,30 @@ def check_for_update_status(
 def _validate_installer_url(installer_url: str) -> None:
     """Validate that ``installer_url`` is a safe HTTPS GitHub download.
 
-    Raises ``ValueError`` unless the URL uses HTTPS and points at one of GitHub's
-    download hosts. This is the single place where untrusted installer URLs from
-    a release payload are rejected before any request is made.
+    Raises ``ValueError`` unless the URL uses HTTPS, contains no userinfo
+    credentials (which could otherwise spoof ``netloc``), and resolves its
+    ``hostname`` to one of GitHub's download hosts.
     """
     parsed = urllib.parse.urlparse(installer_url)
     if parsed.scheme != "https":
         raise ValueError(f"Disallowed installer URL scheme: {parsed.scheme!r} (only HTTPS is permitted)")
-    if not _is_github_host(parsed.netloc):
-        raise ValueError(f"Disallowed installer host: {parsed.netloc!r} (only GitHub download hosts are permitted)")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Disallowed credentials in installer download URL")
+    if parsed.hostname not in _GITHUB_INSTALLER_HOSTS:
+        raise ValueError(f"Disallowed installer host: {parsed.hostname!r} (only GitHub download hosts are permitted)")
+
+
+def _open_validated_github_response(url: str):
+    """Open ``url`` after validating both the initial URL and any redirect target."""
+    _validate_installer_url(url)
+    request = urllib.request.Request(url)
+    response = _HTTP_OPENER.open(request, timeout=_NETWORK_TIMEOUT)
+    try:
+        _validate_installer_url(response.geturl())
+    except Exception:
+        response.close() if hasattr(response, "close") else None
+        raise
+    return response
 
 
 def _hash_file(path: "os.PathLike[str]") -> str:
@@ -279,19 +344,19 @@ def _hash_file(path: "os.PathLike[str]") -> str:
     return digest.hexdigest()
 
 
-def _fetch_sha256(sidecar_url: str) -> str:
+def _fetch_sha256(sidecar_url: str) -> str | None:
     """Download a ``<asset>.sha256`` sidecar and return its expected digest.
 
     The sidecar's text is whitespace-trimmed and the first token kept, so
     GitHub-style "hexdigest  filename" files are handled. ``None`` is returned
-    when the sidecar is missing or unparseable (e.g. a release published without
-    one), so the download can proceed in degraded mode.
+    when the sidecar cannot be fetched, redirected safely, or parsed; callers
+    must refuse to launch when a release declared a sidecar that failed to fetch.
     """
     try:
-        request = urllib.request.Request(sidecar_url)
-        with _HTTP_OPENER.open(request, timeout=_NETWORK_TIMEOUT) as response:
-            return response.read().decode("utf-8").split()[0].strip().lower()
-    except Exception as exc:  # noqa: BLE001 - a missing/unverifiable sidecar is non-fatal
+        with _open_validated_github_response(sidecar_url) as response:
+            tokens = response.read().decode("utf-8").split()
+            return tokens[0].strip().lower() if tokens else None
+    except Exception as exc:  # noqa: BLE001 - caller checks None to fail closed
         logger.debug("Installer hash sidecar unavailable: %s", exc)
         return None
 
@@ -299,41 +364,25 @@ def _fetch_sha256(sidecar_url: str) -> str:
 def _download_to(installer_url: str, dest: "os.PathLike[str]") -> None:
     """Download the installer ``installer_url`` to ``dest``.
 
-    Only ``https://`` GitHub-hosted URLs are permitted; anything else raises so
-    we never fetch an arbitrary ``file:`` / custom scheme supplied in the
-    payload. The download is streamed to disk (``shutil.copyfileobj``) rather
-    than buffered in memory, and carries the network timeout so a stalled
-    connection cannot hang the UI thread.
+    Only ``https://`` GitHub-hosted URLs (including redirect targets) are
+    permitted. The download is streamed to disk (``shutil.copyfileobj``) with
+    the network timeout so a stalled connection cannot hang the UI thread.
     """
-    _validate_installer_url(installer_url)
-    request = urllib.request.Request(installer_url)
-    with _HTTP_OPENER.open(request, timeout=_NETWORK_TIMEOUT) as response:
+    with _open_validated_github_response(installer_url) as response:
         with open(dest, "wb") as handle:
             shutil.copyfileobj(response, handle)
 
 
-def _normalize_netloc(netloc: str) -> str:
-    """Strip an optional ``:port`` suffix from a URL netloc."""
-    if ":" in netloc:
-        return netloc.rsplit(":", 1)[0]
-    return netloc
-
-
-def _is_github_host(netloc: str) -> bool:
-    """Return True when ``netloc`` (with optional port) is a GitHub download host."""
-    return _normalize_netloc(netloc) in _GITHUB_INSTALLER_HOSTS
-
-
-def _open_installer(path: "os.PathLike[str]") -> bool:
+def open_installer(path: "os.PathLike[str]") -> bool:
     """Launch the downloaded installer using the platform's file association."""
-    path = str(path)
+    path_str = str(path)
     if sys.platform == "win32":
-        os.startfile(path)
+        os.startfile(path_str)
     else:
         # argv list + no shell avoids command injection when the temp filename
         # is later used (bandit B605). Output is discarded like the old shell.
         subprocess.Popen(
-            ["xdg-open" if sys.platform != "darwin" else "open", path],
+            ["xdg-open" if sys.platform != "darwin" else "open", path_str],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             close_fds=True,
@@ -341,13 +390,15 @@ def _open_installer(path: "os.PathLike[str]") -> bool:
     return True
 
 
-def verify_installer(path: "os.PathLike[str]", expected_hash: str | None) -> bool:
-    """Return True when the downloaded installer is authentic (or unverifiable).
+_open_installer = open_installer
 
-    Compares the file's SHA-256 against ``expected_hash``. When no expected hash
-    is available (a release published without a ``.sha256`` sidecar), the file is
-    accepted so a missing sidecar never blocks a legitimate download -- the hash
-    is a belt that improves, never disables, integrity checking.
+
+def verify_installer(path: "os.PathLike[str]", expected_hash: str | None) -> bool:
+    """Return True when the downloaded installer matches ``expected_hash``.
+
+    When ``expected_hash`` is ``None`` (caller determined the release has no
+    sidecar), returns True. When an expected hash is provided, compares the
+    file's SHA-256 digest case-insensitively.
     """
     if not expected_hash:
         return True
@@ -358,22 +409,20 @@ def verify_installer(path: "os.PathLike[str]", expected_hash: str | None) -> boo
         return False
 
 
-def download_and_open_installer(
+def download_installer(
     release: LatestRelease,
     downloader: Downloader = _download_to,
-    opener_file: InstallerOpener = _open_installer,
     hash_fetcher: HashFetcher = _fetch_sha256,
 ) -> DownloadResult:
-    """Download the release installer to a temp file and open it.
+    """Download and verify the release installer to a temp file without launching it.
 
-    When the release publishes a ``.sha256`` sidecar, the downloaded installer's
-    digest is verified against it before launch; a mismatch aborts without
-    launching. ``DownloadResult.launched`` is True when the installer ran, and
-    ``DownloadResult.hash_mismatch`` records whether verification rejected the
-    file so the UI can explain why.
+    When the release publishes a ``.sha256`` sidecar, the sidecar must fetch
+    successfully and match the downloaded file; otherwise the temp file is
+    removed and launch is refused.
     """
     if not release.installer_url:
         return DownloadResult(launched=False)
+    dest: Path | None = None
     try:
         # Fixed prefix + suffix so the temp name never reflects the (untrusted)
         # URL and is always a plain .exe.
@@ -381,23 +430,48 @@ def download_and_open_installer(
         os.close(fd)
         dest = Path(raw_path)
         downloader(release.installer_url, dest)
-        if not verify_installer(dest, release.sidecar_url and hash_fetcher(release.sidecar_url)):
-            logger.debug("Installer SHA-256 mismatch; refusing to launch.")
-            return DownloadResult(launched=False, hash_mismatch=True)
-        return DownloadResult(launched=bool(opener_file(dest)))
+        if release.sidecar_url:
+            expected_hash = hash_fetcher(release.sidecar_url)
+            if not expected_hash:
+                dest.unlink(missing_ok=True)
+                logger.debug("Installer SHA-256 sidecar could not be retrieved; refusing to launch.")
+                return DownloadResult(launched=False, hash_unavailable=True)
+            if not verify_installer(dest, expected_hash):
+                dest.unlink(missing_ok=True)
+                logger.debug("Installer SHA-256 mismatch; refusing to launch.")
+                return DownloadResult(launched=False, hash_mismatch=True)
+        return DownloadResult(launched=False, installer_path=dest)
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        logger.debug("Failed to download/open installer: %s", exc)
+        if dest is not None:
+            dest.unlink(missing_ok=True)
+        logger.debug("Failed to download installer: %s", exc)
         return DownloadResult(launched=False)
+
+
+def download_and_open_installer(
+    release: LatestRelease,
+    downloader: Downloader = _download_to,
+    opener_file: InstallerOpener = open_installer,
+    hash_fetcher: HashFetcher = _fetch_sha256,
+) -> DownloadResult:
+    """Download, verify, and immediately open the release installer."""
+    result = download_installer(release, downloader=downloader, hash_fetcher=hash_fetcher)
+    if result.installer_path is None:
+        return result
+    try:
+        launched = bool(opener_file(result.installer_path))
+    except OSError as exc:
+        result.installer_path.unlink(missing_ok=True)
+        logger.debug("Failed to open installer: %s", exc)
+        return DownloadResult(launched=False)
+    return DownloadResult(launched=launched, installer_path=result.installer_path)
 
 
 @dataclass(frozen=True)
 class DownloadResult:
-    """Outcome of :func:`download_and_open_installer`.
-
-    ``launched`` is True when the installer ran. ``hash_mismatch`` records a
-    verification rejection so the caller can surface a specific message instead
-    of a generic failure.
-    """
+    """Outcome of :func:`download_installer` / :func:`download_and_open_installer`."""
 
     launched: bool = False
     hash_mismatch: bool = False
+    hash_unavailable: bool = False
+    installer_path: Path | None = None
