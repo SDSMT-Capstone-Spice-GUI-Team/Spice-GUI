@@ -50,6 +50,7 @@ class ComponentGraphicsItem(QGraphicsItem):
 
         self._position_update_timer = None
         self._pending_position = None
+        self._old_foreground_rects = []
 
         self._hovered = False
 
@@ -260,7 +261,10 @@ class ComponentGraphicsItem(QGraphicsItem):
         return QRectF(-40, -30, 80, 60)
 
     def boundingRect(self):
-        base = self._symbol_rect()
+        # Selection/hover (-40, -20, 80, 40) and locked/grading (-42, -22, 84, 44)
+        # outlines with up to 3px strokes extend past narrower symbol rects
+        # (OpAmp, BJT NPN/PNP) when labels are hidden.
+        base = self._symbol_rect().united(QRectF(-44, -24, 88, 48))
 
         # Expand to include text labels that paint() draws above the symbol.
         # paint() draws text inside a rotated/flipped painter context, so
@@ -617,6 +621,10 @@ class ComponentGraphicsItem(QGraphicsItem):
             grid_x = round(new_pos.x() / GRID_SIZE) * GRID_SIZE
             grid_y = round(new_pos.y() / GRID_SIZE) * GRID_SIZE
             snapped_pos = self._clamp_position(QPointF(grid_x, grid_y))
+            # Capture foreground label boxes tied to this component before pos()
+            # updates so both old and new rects can be invalidated after move.
+            if self.canvas and hasattr(self.canvas, "component_foreground_rects"):
+                self._old_foreground_rects = self.canvas.component_foreground_rects(self)
             raw_delta = new_pos - self.pos()
 
             # A group drag must move every selected component by the same
@@ -661,8 +669,19 @@ class ComponentGraphicsItem(QGraphicsItem):
 
             return committed
         elif change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
-            # Show straight-line preview for connected wires during drag
-            # (full pathfinding runs after drag ends via debounced timer)
+            # Invalidate foreground overlay boxes (node labels, OP voltages,
+            # branch currents) at both old and new positions (#975).
+            old_fg = getattr(self, "_old_foreground_rects", None)
+            if old_fg:
+                self._old_foreground_rects = []
+                if self.canvas and hasattr(self.canvas, "invalidate_foreground_rects"):
+                    self.canvas.invalidate_foreground_rects(old_fg)
+            if (
+                self.canvas
+                and hasattr(self.canvas, "component_foreground_rects")
+                and hasattr(self.canvas, "invalidate_foreground_rects")
+            ):
+                self.canvas.invalidate_foreground_rects(self.canvas.component_foreground_rects(self))
             self.update()
             # Skip wire preview for followers during group drag to avoid
             # tearing artifacts from rapid forced scene repaints (#442).
