@@ -1,7 +1,7 @@
 import logging
 
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QBrush, QPainter, QPen
+from PyQt6.QtGui import QBrush, QFontMetricsF, QPainter, QPen
 from PyQt6.QtWidgets import (
     QGraphicsLineItem,
     QGraphicsScene,
@@ -230,16 +230,27 @@ class CircuitCanvasView(QGraphicsView):
             del self.components[component_id]
             self._scene.update()
 
+    def _with_foreground_invalidation(self, comp, fn) -> None:
+        """Run *fn* and invalidate foreground label rects before and after."""
+        old_fg = self.component_foreground_rects(comp)
+        fn()
+        self.invalidate_foreground_rects(old_fg)
+        self.invalidate_foreground_rects(self.component_foreground_rects(comp))
+
     def _handle_component_moved(self, component_data) -> None:
         """Update graphics item position - disable change flag to prevent recursion"""
         from PyQt6.QtWidgets import QGraphicsItem
 
         comp = self.components.get(component_data.component_id)
         if comp:
-            # Disable ItemSendsGeometryChanges to prevent infinite recursion
-            comp.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, False)
-            comp.setPos(*component_data.position)
-            comp.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
+
+            def _move():
+                # Disable ItemSendsGeometryChanges to prevent infinite recursion
+                comp.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, False)
+                comp.setPos(*component_data.position)
+                comp.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
+
+            self._with_foreground_invalidation(comp, _move)
 
             # Batch reroute: collect component, defer actual rerouting
             self._pending_reroute_components.add(comp)
@@ -278,18 +289,26 @@ class CircuitCanvasView(QGraphicsView):
         """Update graphics item rotation from authoritative model data."""
         comp = self.components.get(component_data.component_id)
         if comp:
-            comp.sync_from_data(component_data)
-            comp.update_terminals()
-            comp.update()
+
+            def _rotate():
+                comp.sync_from_data(component_data)
+                comp.update_terminals()
+                comp.update()
+
+            self._with_foreground_invalidation(comp, _rotate)
             self.reroute_connected_wires(comp)
 
     def _handle_component_flipped(self, component_data) -> None:
         """Update graphics item flip from authoritative model data."""
         comp = self.components.get(component_data.component_id)
         if comp:
-            comp.sync_from_data(component_data)
-            comp.update_terminals()
-            comp.update()
+
+            def _flip():
+                comp.sync_from_data(component_data)
+                comp.update_terminals()
+                comp.update()
+
+            self._with_foreground_invalidation(comp, _flip)
             self.reroute_connected_wires(comp)
 
     def _handle_component_value_changed(self, component_data) -> None:
@@ -1727,27 +1746,104 @@ class CircuitCanvasView(QGraphicsView):
                     painter.setPen(probe_v_pen)
                     self._draw_label_box(painter, pos, text, y_above=False, pen=probe_v_pen)
 
-    def _draw_label_box(self, painter, pos, text, y_above=True, pen=None):
-        """Draw a text label with background box at the given position."""
-        metrics = painter.fontMetrics()
+    @staticmethod
+    def _label_box_rect(pos, text, metrics, y_above=True):
+        """Return the scene-coordinate bounding rect for a foreground label box."""
         lines = text.split("\n")
         max_width = max(metrics.horizontalAdvance(line) for line in lines)
         text_height = metrics.height() * len(lines)
 
         if y_above:
-            label_rect = QRectF(
+            return QRectF(
                 pos.x() - max_width / 2 - 2,
                 pos.y() - text_height - 2,
                 max_width + 4,
                 text_height + 4,
             )
-        else:
-            label_rect = QRectF(
-                pos.x() - max_width / 2 - 2,
-                pos.y() - 2,
-                max_width + 4,
-                text_height + 4,
-            )
+        return QRectF(
+            pos.x() - max_width / 2 - 2,
+            pos.y() - 2,
+            max_width + 4,
+            text_height + 4,
+        )
+
+    def component_foreground_rects(self, comp_item):
+        """Return padded scene rects of foreground label boxes tied to *comp_item*.
+
+        ``drawForeground`` paints node-label boxes, OP voltage boxes, and
+        branch-current boxes outside ``comp_item.boundingRect()``. Computing
+        their exact scene rects lets callers invalidate only those regions on
+        move under ``MinimalViewportUpdate``.
+        """
+        show_op = bool(self.show_op_annotations and self.show_node_voltages and self.node_voltages)
+        if not self.show_node_labels and not show_op:
+            return []
+
+        rects = []
+        comp_id = getattr(comp_item, "component_id", None)
+
+        # Deduplicate nodes connected to any terminal of this component.
+        connected_nodes = []
+        seen_node_ids = set()
+        if comp_id is not None:
+            for term_idx in range(len(getattr(comp_item, "terminals", []))):
+                node = self.terminal_to_node.get((comp_id, term_idx))
+                if node is not None and id(node) not in seen_node_ids:
+                    seen_node_ids.add(id(node))
+                    connected_nodes.append(node)
+
+        if connected_nodes and (self.show_node_labels or show_op):
+            node_metrics = QFontMetricsF(theme_manager.font("node_label")) if self.show_node_labels else None
+            op_metrics = QFontMetricsF(theme_manager.font("op_annotation")) if show_op else None
+            if show_op:
+                from utils.format_utils import format_si
+
+            for node in connected_nodes:
+                pos = self._get_node_position(node)
+                if not pos:
+                    continue
+                label = node.get_label()
+                if node_metrics is not None:
+                    rects.append(self._label_box_rect(pos, label, node_metrics, y_above=True))
+                if op_metrics is not None and label in self.node_voltages:
+                    text = format_si(self.node_voltages[label], "V")
+                    offset_y = 14 if self.show_node_labels else 0
+                    draw_pos = QPointF(pos.x(), pos.y() + offset_y)
+                    rects.append(self._label_box_rect(draw_pos, text, op_metrics, y_above=False))
+
+        if show_op and self.branch_currents and comp_id is not None:
+            comp_ref = comp_id.lower()
+            if comp_ref in self.branch_currents:
+                from utils.format_utils import format_si
+
+                text = format_si(self.branch_currents[comp_ref], "A")
+                comp_rect = comp_item.boundingRect()
+                center = comp_item.mapToScene(comp_rect.center())
+                draw_pos = QPointF(center.x() + comp_rect.width() / 2 + 5, center.y())
+                op_metrics = QFontMetricsF(theme_manager.font("op_annotation"))
+                rects.append(self._label_box_rect(draw_pos, text, op_metrics, y_above=False))
+
+        if not rects:
+            return rects
+
+        # Pad for pen width, antialiasing, integer drawText rounding, and zoom.
+        xf = self.transform()
+        scale = min(abs(xf.m11()), abs(xf.m22()))
+        margin = max(4.0, 4.0 / max(scale, 0.1))
+        return [r.adjusted(-margin, -margin, margin, margin) for r in rects]
+
+    def invalidate_foreground_rects(self, rects):
+        """Invalidate the given scene rects so drawForeground boxes repaint."""
+        if not self._scene or not rects:
+            return
+        for rect in rects:
+            if rect.isValid():
+                self._scene.update(rect)
+
+    def _draw_label_box(self, painter, pos, text, y_above=True, pen=None):
+        """Draw a text label with background box at the given position."""
+        metrics = painter.fontMetrics()
+        label_rect = self._label_box_rect(pos, text, metrics, y_above=y_above)
 
         painter.drawRect(label_rect)
 
@@ -1758,7 +1854,7 @@ class CircuitCanvasView(QGraphicsView):
         else:
             y_offset = int(pos.y() + metrics.ascent())
 
-        for line in lines:
+        for line in text.split("\n"):
             text_width = metrics.horizontalAdvance(line)
             painter.drawText(int(pos.x() - text_width / 2), y_offset, line)
             y_offset += metrics.height()

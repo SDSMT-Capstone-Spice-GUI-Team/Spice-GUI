@@ -50,7 +50,7 @@ class ComponentGraphicsItem(QGraphicsItem):
 
         self._position_update_timer = None
         self._pending_position = None
-        self._drag_old_rect = None  # scene-rect of prior position; invalidated after each move
+        self._old_foreground_rects = []
 
         self._hovered = False
 
@@ -58,22 +58,6 @@ class ComponentGraphicsItem(QGraphicsItem):
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges)
         self.setAcceptHoverEvents(True)
-
-        # Cache this item so dragging leaves no trailing "stack" of outlines.
-        # QGraphicsItem dragging moves the item by the *entire* mouse
-        # translation (many pixels at once), and the view uses
-        # MinimalViewportUpdate, which only repaints the region the item just
-        # moved *into*. Without a cache, the region the item just left is never
-        # invalidated and its old outline stays on screen (the classic
-        # QGraphicsView ghosting artifact). ItemCoordinateCache keeps a cached
-        # pixmap; Qt auto-invalidates both the old and new cache rectangles on
-        # every move, so the old outline is redrawn over.
-        # NOTE: do NOT set ItemCoordinateCache. Qt rasterizes cached items to a
-        # raster <image> during vector output (SVG), which breaks the SVG export
-        # test and degrades vector exports. Drag ghosting (#975/#866) is instead
-        # prevented by invalidating the previous position rect in itemChange.
-        # (ItemCache only exists in newer PyQt6; on older builds referencing it
-        # raises AttributeError at item construction.)
 
         # Create terminals
         self.update_terminals()
@@ -277,7 +261,10 @@ class ComponentGraphicsItem(QGraphicsItem):
         return QRectF(-40, -30, 80, 60)
 
     def boundingRect(self):
-        base = self._symbol_rect()
+        # Selection/hover (-40, -20, 80, 40) and locked/grading (-42, -22, 84, 44)
+        # outlines with up to 3px strokes extend past narrower symbol rects
+        # (OpAmp, BJT NPN/PNP) when labels are hidden.
+        base = self._symbol_rect().united(QRectF(-44, -24, 88, 48))
 
         # Expand to include text labels that paint() draws above the symbol.
         # paint() draws text inside a rotated/flipped painter context, so
@@ -634,13 +621,10 @@ class ComponentGraphicsItem(QGraphicsItem):
             grid_x = round(new_pos.x() / GRID_SIZE) * GRID_SIZE
             grid_y = round(new_pos.y() / GRID_SIZE) * GRID_SIZE
             snapped_pos = self._clamp_position(QPointF(grid_x, grid_y))
-            # Capture the scene-rect of the *current* (old) position while pos()
-            # has not moved yet, so we can invalidate it after the move and keep
-            # MinimalViewportUpdate from leaving a trailing ghost outline
-            # (#975, #866). This mirrors the wire_item.py pattern; ItemCoordinateCache
-            # is deliberately avoided because Qt rasterizes cached items during
-            # vector output and breaks the SVG export test.
-            self._drag_old_rect = self.mapToScene(self.boundingRect()).boundingRect()
+            # Capture foreground label boxes tied to this component before pos()
+            # updates so both old and new rects can be invalidated after move.
+            if self.canvas and hasattr(self.canvas, "component_foreground_rects"):
+                self._old_foreground_rects = self.canvas.component_foreground_rects(self)
             raw_delta = new_pos - self.pos()
 
             # A group drag must move every selected component by the same
@@ -685,19 +669,19 @@ class ComponentGraphicsItem(QGraphicsItem):
 
             return committed
         elif change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
-            # Show straight-line preview for connected wires during drag
-            # (full pathfinding runs after drag ends via debounced timer)
-            # Invalidate the *previous* position so dragging leaves no trailing
-            # ghost outlines (#975, #866). MinimalViewportUpdate only repaints
-            # the region the item moved into, so the region it just left is
-            # never cleared on its own. Invalidate the old rect before the new
-            # one (captured while pos() was still valid), mirroring the
-            # wire_item.py pattern; ItemCoordinateCache is avoided because Qt
-            # rasterizes cached items during vector output and breaks the SVG
-            # export test.
-            old_rect = getattr(self, "_drag_old_rect", None)
-            if old_rect is not None and self.scene():
-                self.scene().update(old_rect)
+            # Invalidate foreground overlay boxes (node labels, OP voltages,
+            # branch currents) at both old and new positions (#975).
+            old_fg = getattr(self, "_old_foreground_rects", None)
+            if old_fg:
+                self._old_foreground_rects = []
+                if self.canvas and hasattr(self.canvas, "invalidate_foreground_rects"):
+                    self.canvas.invalidate_foreground_rects(old_fg)
+            if (
+                self.canvas
+                and hasattr(self.canvas, "component_foreground_rects")
+                and hasattr(self.canvas, "invalidate_foreground_rects")
+            ):
+                self.canvas.invalidate_foreground_rects(self.canvas.component_foreground_rects(self))
             self.update()
             # Skip wire preview for followers during group drag to avoid
             # tearing artifacts from rapid forced scene repaints (#442).
