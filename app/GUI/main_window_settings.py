@@ -132,6 +132,10 @@ class SettingsMixin:
 
     def closeEvent(self, event):
         """Save settings before closing"""
+        update_worker = getattr(self, "_update_worker", None)
+        if update_worker is not None and update_worker.isRunning():
+            update_worker.stop()
+            update_worker.wait(1000)
         self._save_settings()
         self.file_ctrl.clear_auto_save()
         if self.splash_screen is not None:
